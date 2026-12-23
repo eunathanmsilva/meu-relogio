@@ -36,7 +36,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;f
  <div id="hours" role="img" aria-label="Batimentos por hora"></div><div class="l" id="hoursL">Batimentos por hora: sem dados</div>
 </section>
 <section><h2>Treinos salvos</h2><div id="list"></div></section>
-<section><details><summary>Relatório técnico</summary><button id="copy">Copiar relatório</button><pre id="log"></pre></details></section>
+<section><details><summary>Relatório técnico (versão 4)</summary><button id="copy">Copiar relatório</button><pre id="log"></pre></details></section>
 </main><script>
 const $=i=>document.getElementById(i),S='-b5a3-f393-e0a9-e50e24dcca9e',p2=n=>String(n).padStart(2,'0');
 const hex=a=>[...a].map(b=>b.toString(16).padStart(2,'0')).join(' '),wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -44,14 +44,18 @@ const lines=[],log=s=>{lines.push(new Date().toLocaleTimeString('pt-BR')+' '+s);
 const say=s=>{$('msg').textContent=s;log(s)};
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
 const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));return true}catch{return false}};
+// Alguns navegadores rejeitam com texto puro em vez de Error.
+const why=e=>e?.message||String(e||'erro sem descrição');
+const limit=(p,ms,what)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(Error(`${what}: sem resposta em ${ms/1000} s`)),ms))]);
 /* ---------- Relógio ---------- */
 let dev=null,tx=null,part=null,chain=Promise.resolve();
 const frame=(cmd,op,d=[])=>Uint8Array.from([0xab,0,d.length+3,0xff,cmd,op,...d]);
 // As escritas são enfileiradas: o Bluetooth do navegador recusa duas ao mesmo tempo.
-const send=f=>chain=chain.then(async()=>{if(!tx)return;log('-> '+hex(f));await tx.writeValueWithoutResponse(f);await wait(80)}).catch(e=>log('Falha ao enviar: '+e.message));
+const send=f=>chain=chain.then(async()=>{if(!tx)return;log('-> '+hex(f));await limit(tx.writeValueWithoutResponse?tx.writeValueWithoutResponse(f):tx.writeValue(f),5000,'envio');await wait(80)}).catch(e=>log('Falha ao enviar: '+why(e)));
 const HR_ON=frame(0xe1,0x80,[1,1,0]),HR_OFF=frame(0xe1,0x80,[5,1,0]);
 function onData(e){
-  let d=new Uint8Array(e.target.value.buffer,e.target.value.byteOffset,e.target.value.byteLength).slice();
+  const v=e.target?.value;if(!v)return;lastData=Date.now();
+  let d=new Uint8Array(v.buffer,v.byteOffset,v.byteLength).slice();
   if(d[0]===0xab||d[0]===0xea)part=null;else if(part)d=Uint8Array.from([...part,...d.slice(1)]);else return;
   if(d.length<3)return;
   if(d.length<(d[1]<<8|d[2])+3){part=d;return}part=null;
@@ -69,26 +73,34 @@ function drawHours(){
 }
 async function askToday(){const t=new Date(),q=[t.getFullYear()-2000,t.getMonth()+1,t.getDate(),0,0];await send(frame(0x51,0x80,[0,...q,...q]))}
 let linking=false;
-const limit=(p,ms)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(Error('o relógio não respondeu')),ms))]);
+let lastData=0;
 // A conexão pode cair logo ao abrir: tenta de novo, soltando a anterior.
 async function linkRetry(max){
   if(linking)return;linking=true;
   try{for(let i=1;;i++){
     say(`Conectando ao relógio (tentativa ${i} de ${max})`);
-    try{await limit(link(),20000);if(!dev.gatt.connected)throw Error('a conexão caiu');ready();return}
-    catch(e){tx=null;log('Falhou: '+e.message);try{dev.gatt.disconnect()}catch{}
+    try{await link();ready();return}
+    catch(e){tx=null;log('Falhou em '+why(e));try{dev.gatt.disconnect()}catch{}
       if(i>=max)throw e;await wait(Math.min(1500*i,5000))}
   }}finally{linking=false}
 }
 function ready(){$('con').textContent='Conectado';$('con').disabled=true;say('Conectado a '+(dev.name||'relógio'))}
 async function link(){
-  part=null;const g=await dev.gatt.connect(),s=await g.getPrimaryService('6e400001'+S);
-  const w=await s.getCharacteristic('6e400002'+S),n=await s.getCharacteristic('6e400003'+S);
-  n.addEventListener('characteristicvaluechanged',onData);await n.startNotifications();tx=w;
+  part=null;const t0=Date.now();
+  const step=async(what,ms,f)=>{try{const x=await limit(f(),ms,what);log(`ok: ${what}`);return x}catch(e){const m=why(e);throw Error(m.startsWith(what)?m:`${what}: ${m}`)}};
+  const g=await step('conexão',25000,()=>dev.gatt.connect())||dev.gatt;
+  const s=await step('serviço',20000,()=>g.getPrimaryService('6e400001'+S));
+  const w=await step('canal de envio',10000,()=>s.getCharacteristic('6e400002'+S)),n=await step('canal de leitura',10000,()=>s.getCharacteristic('6e400003'+S));
+  n.addEventListener('characteristicvaluechanged',onData);
+  await step('avisos',10000,()=>n.startNotifications());tx=w;
   // Mesma abertura que o app original usa: sessão e hora certa.
   const t=new Date(),y=t.getFullYear();
   await send(frame(0x20,0x80,[2,2]));
   await send(frame(0x93,0x80,[0,y>>8,y&255,t.getMonth()+1,t.getDate(),t.getHours(),t.getMinutes(),t.getSeconds()]));
+  // O que vale é o relógio responder; "connected" nem sempre é confiável.
+  await send(frame(0x92,0x80,[1]));
+  for(let i=0;i<16&&lastData<t0;i++)await wait(500);
+  if(lastData<t0)throw Error('resposta do relógio: nada em 8 s');
 }
 async function lost(){
   tx=null;hrState='off';if(linking)return;
@@ -101,7 +113,7 @@ $('con').onclick=async()=>{
   try{const d=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:['6e400001'+S]});
     if(d!==dev){dev=d;d.addEventListener('gattserverdisconnected',lost)}
     await linkRetry(6);await askToday();
-  }catch(e){if(!tx){$('con').disabled=false;say(e.name==='NotFoundError'?'Nenhum relógio escolhido':'Não conectou. Confira se outro app ou aba está usando o relógio e tente de novo. ('+e.message+')')}}
+  }catch(e){if(!tx){$('con').disabled=false;say(e.name==='NotFoundError'?'Nenhum relógio escolhido':'Não conectou. Confira se outro app ou aba está usando o relógio e tente de novo. ('+why(e)+')')}}
 };
 /* ---------- Batimentos ----------
    O relógio mede sob pedido e responde cerca de 60 s depois.
@@ -198,6 +210,6 @@ function drawList(){
   if(!all.length)$('list').textContent='Nenhum treino ainda.';
 }
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(lines.join('\n'));$('copy').textContent='Copiado'}catch{const r=document.createRange();r.selectNodeContents($('log'));getSelection().removeAllRanges();getSelection().addRange(r)}};
-drawHours();drawList();
+log('Versão 4, '+navigator.userAgent);drawHours();drawList();
 const old=load('current',null);if(old){if(old.state==='run'){const l=old.segs.flat().at(-1)?.[0]||old.since;old.ms+=Math.max(0,l-old.since);old.state='pause'}begin(old);say('Treino recuperado e em pausa')}
 </script></body></html>

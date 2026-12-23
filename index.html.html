@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Meu Relógio</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f4;--card:#fff;--ink:#17201c;--mute:#5a6660;--line:#d9dfdc;--go:#0b6e4f;--stop:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#101513;--card:#1a211e;--ink:#eef3f0;--mute:#a0aca6;--line:#303a35;--go:#17835f;--stop:#c9443b}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:max(16px,env(safe-area-inset-top)) 16px 40px}
+h1{font-size:1.35rem;margin:0}h2{font-size:1.05rem;margin:0 0 10px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:6px}
+section{background:var(--card);border-radius:14px;padding:16px;margin-top:14px}
+button,select{font:inherit;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:8px 16px}
+button{cursor:pointer;font-weight:600}button.go{background:var(--go);border-color:var(--go);color:#fff}button.stop{background:var(--stop);border-color:var(--stop);color:#fff}
+button:disabled{opacity:.5;cursor:default}[hidden]{display:none!important}
+.nums{display:grid;grid-template-columns:1fr 1fr;gap:14px 12px}.n{font-size:1.9rem;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.15}
+.l,#msg,.hint{color:var(--mute);font-size:.9rem}#msg{min-height:1.4em}.row{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}.row>*{flex:1}
+#hours{display:flex;gap:2px;height:90px;align-items:flex-end;margin-top:14px}#hours i{flex:1;background:var(--line);border-radius:2px 2px 0 0;min-height:2px}#hours i.on{background:var(--go)}
+.w{border-top:1px solid var(--line);padding:12px 0}.w:first-child{border:0}.w .row{margin-top:8px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;font-size:12px}summary{cursor:pointer;min-height:32px}
+</style></head><body><main>
+<header><h1>Meu Relógio</h1><button id="con" class="go">Conectar</button></header>
+<div id="msg" role="status">Relógio desconectado</div>
+<section><h2>Treino</h2>
+ <div class="nums">
+  <div><div class="n" id="time">0:00</div><div class="l">Tempo</div></div>
+  <div><div class="n" id="dist">0,00</div><div class="l">km</div></div>
+  <div><div class="n" id="bpm">--</div><div class="l" id="bpmAge">bpm</div></div>
+  <div><div class="n" id="pace">--</div><div class="l" id="paceL">min/km</div></div>
+ </div>
+ <div class="row" id="idle"><select id="sport" aria-label="Atividade"><option value="Running">Corrida</option><option value="Walk">Caminhada</option><option value="Biking">Ciclismo</option></select><button id="start" class="go">Iniciar</button></div>
+ <div class="row" id="busy" hidden><button id="pause">Pausar</button><button id="end" class="stop">Encerrar</button></div>
+ <p class="hint" id="gps">Deixe a tela ligada e o app aberto durante o treino.</p>
+</section>
+<section><h2>Hoje</h2>
+ <div class="nums"><div><div class="n" id="steps">--</div><div class="l">Passos</div></div><div><div class="n" id="bat">--</div><div class="l">Bateria do relógio</div></div></div>
+ <div id="hours" role="img" aria-label="Batimentos por hora"></div><div class="l" id="hoursL">Batimentos por hora: sem dados</div>
+</section>
+<section><h2>Treinos salvos</h2><div id="list"></div></section>
+<section><details><summary>Relatório técnico</summary><button id="copy">Copiar relatório</button><pre id="log"></pre></details></section>
+</main><script>
+const $=i=>document.getElementById(i),S='-b5a3-f393-e0a9-e50e24dcca9e',p2=n=>String(n).padStart(2,'0');
+const hex=a=>[...a].map(b=>b.toString(16).padStart(2,'0')).join(' '),wait=ms=>new Promise(r=>setTimeout(r,ms));
+const lines=[],log=s=>{lines.push(new Date().toLocaleTimeString('pt-BR')+' '+s);if(lines.length>1500)lines.shift();$('log').textContent=lines.join('\n')};
+const say=s=>{$('msg').textContent=s;log(s)};
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));return true}catch{return false}};
+/* ---------- Relógio ---------- */
+let dev=null,tx=null,part=null,chain=Promise.resolve();
+const frame=(cmd,op,d=[])=>Uint8Array.from([0xab,0,d.length+3,0xff,cmd,op,...d]);
+// As escritas são enfileiradas: o Bluetooth do navegador recusa duas ao mesmo tempo.
+const send=f=>chain=chain.then(async()=>{if(!tx)return;log('-> '+hex(f));await tx.writeValueWithoutResponse(f);await wait(80)}).catch(e=>log('Falha ao enviar: '+e.message));
+const HR_ON=frame(0xe1,0x80,[1,1,0]),HR_OFF=frame(0xe1,0x80,[5,1,0]);
+function onData(e){
+  let d=new Uint8Array(e.target.value.buffer,e.target.value.byteOffset,e.target.value.byteLength).slice();
+  if(d[0]===0xab||d[0]===0xea)part=null;else if(part)d=Uint8Array.from([...part,...d.slice(1)]);else return;
+  if(d.length<3)return;
+  if(d.length<(d[1]<<8|d[2])+3){part=d;return}part=null;
+  log('<- '+hex(d));if(d[0]!==0xab||d.length<6)return;
+  if(d[4]===0xe1&&d[5]===2&&d.length>6)gotHr(d[6]);
+  if(d[4]===0x91&&d.length>7)$('bat').textContent=d[7]+'%';
+  if(d[4]===0x51&&d[5]===8&&d.length>8)$('steps').textContent=(d[6]<<16|d[7]<<8|d[8]).toLocaleString('pt-BR');
+  if(d[4]===0x51&&d[5]===0x20&&d.length>16){const h=load('hours',{});h[`${2000+d[6]}-${p2(d[7])}-${p2(d[8])} ${p2(d[9])}`]=d[16];const k=Object.keys(h).sort();while(k.length>720)delete h[k.shift()];save('hours',h);drawHours()}
+}
+const dayKey=t=>`${t.getFullYear()}-${p2(t.getMonth()+1)}-${p2(t.getDate())}`;
+function drawHours(){
+  const h=load('hours',{}),k=dayKey(new Date()),v=Array.from({length:24},(_,i)=>h[k+' '+p2(i)]||0),on=v.filter(Boolean);
+  $('hours').replaceChildren(...v.map((x,i)=>{const b=document.createElement('i');if(x){b.className='on';b.style.height=Math.min(100,x/1.8)+'%';b.title=`${i}h: ${x} bpm`}return b}));
+  $('hoursL').textContent=on.length?`Batimentos por hora: de ${Math.min(...on)} a ${Math.max(...on)} bpm`:'Batimentos por hora: sem dados';
+}
+async function askToday(){const t=new Date(),q=[t.getFullYear()-2000,t.getMonth()+1,t.getDate(),0,0];await send(frame(0x51,0x80,[0,...q,...q]))}
+let linking=false;
+const limit=(p,ms)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(Error('o relógio não respondeu')),ms))]);
+// A conexão pode cair logo ao abrir: tenta de novo, soltando a anterior.
+async function linkRetry(max){
+  if(linking)return;linking=true;
+  try{for(let i=1;;i++){
+    say(`Conectando ao relógio (tentativa ${i} de ${max})`);
+    try{await limit(link(),20000);if(!dev.gatt.connected)throw Error('a conexão caiu');ready();return}
+    catch(e){tx=null;log('Falhou: '+e.message);try{dev.gatt.disconnect()}catch{}
+      if(i>=max)throw e;await wait(Math.min(1500*i,5000))}
+  }}finally{linking=false}
+}
+function ready(){$('con').textContent='Conectado';$('con').disabled=true;say('Conectado a '+(dev.name||'relógio'))}
+async function link(){
+  part=null;const g=await dev.gatt.connect(),s=await g.getPrimaryService('6e400001'+S);
+  const w=await s.getCharacteristic('6e400002'+S),n=await s.getCharacteristic('6e400003'+S);
+  n.addEventListener('characteristicvaluechanged',onData);await n.startNotifications();tx=w;
+  // Mesma abertura que o app original usa: sessão e hora certa.
+  const t=new Date(),y=t.getFullYear();
+  await send(frame(0x20,0x80,[2,2]));
+  await send(frame(0x93,0x80,[0,y>>8,y&255,t.getMonth()+1,t.getDate(),t.getHours(),t.getMinutes(),t.getSeconds()]));
+}
+async function lost(){
+  tx=null;hrState='off';if(linking)return;
+  $('con').disabled=false;$('con').textContent='Conectar';say('Relógio desconectado');
+  if(W){$('con').disabled=true;try{await linkRetry(60)}catch{$('con').disabled=false;say('Não consegui reconectar. Toque em Conectar.')}}
+}
+$('con').onclick=async()=>{
+  if(!navigator.bluetooth)return say('Este navegador não acessa o Bluetooth. No iPhone use o Bluefy; no Windows, Chrome ou Edge.');
+  $('con').disabled=true;
+  try{const d=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:['6e400001'+S]});
+    if(d!==dev){dev=d;d.addEventListener('gattserverdisconnected',lost)}
+    await linkRetry(6);await askToday();
+  }catch(e){if(!tx){$('con').disabled=false;say(e.name==='NotFoundError'?'Nenhum relógio escolhido':'Não conectou. Confira se outro app ou aba está usando o relógio e tente de novo. ('+e.message+')')}}
+};
+/* ---------- Batimentos ----------
+   O relógio mede sob pedido e responde cerca de 60 s depois.
+   Cada pedido devolve um único valor: ao receber, pede o próximo. */
+let hrState='off',hrAt=0,hr=null;
+function gotHr(v){
+  if(v<30||v>230){log('Batimento fora da faixa: '+v);return}
+  hr={v,t:Date.now()};if(hrState==='wait'){hrState='got'}hrAt=Date.now();
+  if(W&&W.state==='run')W.hr.push([hr.t,v]);
+}
+function hrTick(){
+  const want=W&&W.state==='run'&&tx;
+  if(!want){if(hrState!=='off'){send(HR_OFF);hrState='off'}return}
+  const age=Date.now()-hrAt;
+  if(hrState==='off'||(hrState==='got'&&age>500)||(hrState==='wait'&&age>90000)){
+    if(hrState!=='off')send(HR_OFF);
+    send(HR_ON);hrState='wait';hrAt=Date.now();
+  }
+}
+/* ---------- Treino ---------- */
+let W=null,watchId=null,lock=null,lastFix=0;
+const rad=x=>x*Math.PI/180;
+function meters(a,b){const s=Math.sin(rad(b[1]-a[1])/2)**2+Math.cos(rad(a[1]))*Math.cos(rad(b[1]))*Math.sin(rad(b[2]-a[2])/2)**2;return 12742000*Math.asin(Math.sqrt(s))}
+const elapsed=()=>W?W.ms+(W.state==='run'?Date.now()-W.since:0):0;
+const clock=ms=>{const s=Math.floor(ms/1000),h=Math.floor(s/3600);return (h?h+':'+p2(Math.floor(s/60)%60):Math.floor(s/60))+':'+p2(s%60)};
+// Ponto: [hora, lat, lon, altitude, distância]
+function onFix(p){
+  const c=p.coords;$('gps').textContent=`GPS do aparelho: precisão de ${Math.round(c.accuracy)} m`;
+  if(!W||W.state!=='run'||c.accuracy>35)return;
+  const seg=W.segs.at(-1),q=[Date.now(),c.latitude,c.longitude,c.altitude??null,W.dist],a=W.anchor;
+  lastFix=Date.now();
+  if(a){const m=meters(a,q),dt=(q[0]-a[0])/1000,max=W.sport==='Biking'?28:9;
+    if(m>max*Math.max(dt,1))return;           // salto impossível
+    if(m>=Math.max(4,c.accuracy/3)){W.dist+=m;q[4]=W.dist;W.anchor=q}  // ignora tremor parado
+    else{q[1]=a[1];q[2]=a[2]}
+  }else W.anchor=q;
+  seg.push(q);
+}
+async function screenOn(){try{lock=await navigator.wakeLock?.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&W)screenOn()});
+function begin(w){
+  W=w;screenOn();
+  if(navigator.geolocation)watchId=navigator.geolocation.watchPosition(onFix,e=>{$('gps').textContent='Sem GPS: '+e.message},{enableHighAccuracy:true,maximumAge:0,timeout:30000});
+  $('idle').hidden=true;$('busy').hidden=false;$('pause').textContent=W.state==='run'?'Pausar':'Continuar';tick();
+}
+$('start').onclick=()=>{if(!tx)say('Gravando sem o relógio: não haverá batimentos');hr=null;
+  begin({id:Date.now(),sport:$('sport').value,state:'run',since:Date.now(),ms:0,dist:0,segs:[[]],hr:[],anchor:null})};
+$('pause').onclick=()=>{
+  if(W.state==='run'){W.ms=elapsed();W.state='pause';$('pause').textContent='Continuar'}
+  else{W.state='run';W.since=Date.now();W.anchor=null;W.segs.push([]);$('pause').textContent='Pausar'}
+  save('current',W);tick();
+};
+$('end').onclick=()=>{
+  if(!confirm('Encerrar e salvar o treino?'))return;
+  W.ms=elapsed();W.state='done';const all=load('workouts',[]);all.unshift(W);
+  if(!save('workouts',all)){all.shift();say('Memória cheia: o arquivo será baixado agora');exportW(W)}
+  localStorage.removeItem('current');W=null;hrTick();
+  if(watchId!==null)navigator.geolocation.clearWatch(watchId);watchId=null;lock?.release?.();lock=null;
+  $('idle').hidden=false;$('busy').hidden=true;drawList();tick();
+};
+function tick(){
+  hrTick();
+  if(W&&W.state==='run'&&Date.now()-Math.max(lastFix,W.segs.at(-1).at(-1)?.[0]||0)>5000)W.segs.at(-1).push([Date.now(),null,null,null,W.dist]);
+  const ms=elapsed(),km=(W?.dist||0)/1000,bike=(W?.sport||$('sport').value)==='Biking';
+  $('time').textContent=clock(ms);$('dist').textContent=km.toFixed(2).replace('.',',');
+  $('paceL').textContent=bike?'km/h (média)':'min/km (média)';
+  $('pace').textContent=km<.05?'--':bike?(km/(ms/36e5)).toFixed(1).replace('.',','):clock(ms/km);
+  const age=hr?Math.round((Date.now()-hr.t)/1000):0;
+  $('bpm').textContent=hr&&age<120?hr.v:'--';
+  $('bpmAge').textContent=hr&&age<120?`bpm, há ${age} s`:W&&tx?'bpm, medindo':'bpm';
+}
+setInterval(tick,1000);setInterval(()=>{if(W)save('current',W)},10000);setInterval(()=>{if(tx&&!document.hidden)askToday()},300000);
+/* ---------- Arquivo TCX ---------- */
+function tcx(w){
+  const iso=t=>new Date(t).toISOString();
+  // Cada ponto usa a última medição, se tiver até 90 s.
+  const at=t=>{let v=null;for(const x of w.hr){if(x[0]>t)break;if(t-x[0]<=90000)v=x[1]}return v};
+  const pt=p=>{const b=at(p[0]);return `<Trackpoint><Time>${iso(p[0])}</Time>`+(p[1]!==null?`<Position><LatitudeDegrees>${p[1].toFixed(7)}</LatitudeDegrees><LongitudeDegrees>${p[2].toFixed(7)}</LongitudeDegrees></Position>`:'')+(p[3]!==null?`<AltitudeMeters>${p[3].toFixed(1)}</AltitudeMeters>`:'')+`<DistanceMeters>${p[4].toFixed(1)}</DistanceMeters>`+(b?`<HeartRateBpm><Value>${b}</Value></HeartRateBpm>`:'')+'</Trackpoint>'};
+  const v=w.hr.map(x=>x[1]),avg=v.length?`<AverageHeartRateBpm><Value>${Math.round(v.reduce((a,b)=>a+b)/v.length)}</Value></AverageHeartRateBpm><MaximumHeartRateBpm><Value>${Math.max(...v)}</Value></MaximumHeartRateBpm>`:'';
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2"><Activities><Activity Sport="${w.sport==='Walk'?'Other':w.sport}"><Id>${iso(w.id)}</Id><Lap StartTime="${iso(w.id)}"><TotalTimeSeconds>${Math.round(w.ms/1000)}</TotalTimeSeconds><DistanceMeters>${w.dist.toFixed(1)}</DistanceMeters><Calories>0</Calories>${avg}<Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod>${w.segs.filter(s=>s.length).map(s=>`<Track>${s.map(pt).join('')}</Track>`).join('')}</Lap></Activity></Activities></TrainingCenterDatabase>`;
+}
+const NAME={Running:'Corrida',Walk:'Caminhada',Biking:'Ciclismo'};
+async function exportW(w){
+  const t=new Date(w.id),f=new File([tcx(w)],`${NAME[w.sport].toLowerCase()}-${dayKey(t)}-${p2(t.getHours())}${p2(t.getMinutes())}.tcx`,{type:'application/vnd.garmin.tcx+xml'});
+  if(/iPhone|iPad/.test(navigator.userAgent)&&navigator.canShare?.({files:[f]}))try{await navigator.share({files:[f]});return}catch(e){if(e.name==='AbortError')return}
+  const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+}
+function drawList(){
+  const all=load('workouts',[]);$('list').replaceChildren(...all.map(w=>{
+    const d=document.createElement('div'),r=document.createElement('div'),b=document.createElement('button'),x=document.createElement('button');d.className='w';r.className='row';
+    d.textContent=`${NAME[w.sport]}, ${new Date(w.id).toLocaleString('pt-BR',{dateStyle:'short',timeStyle:'short'})}: ${(w.dist/1000).toFixed(2).replace('.',',')} km em ${clock(w.ms)}, ${w.hr.length} medições de batimentos`;
+    b.textContent='Arquivo para o Strava';b.onclick=()=>exportW(w);x.textContent='Apagar';x.onclick=()=>{if(confirm('Apagar este treino?')){save('workouts',load('workouts',[]).filter(y=>y.id!==w.id));drawList()}};
+    r.append(b,x);d.append(r);return d}));
+  if(!all.length)$('list').textContent='Nenhum treino ainda.';
+}
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(lines.join('\n'));$('copy').textContent='Copiado'}catch{const r=document.createRange();r.selectNodeContents($('log'));getSelection().removeAllRanges();getSelection().addRange(r)}};
+drawHours();drawList();
+const old=load('current',null);if(old){if(old.state==='run'){const l=old.segs.flat().at(-1)?.[0]||old.since;old.ms+=Math.max(0,l-old.since);old.state='pause'}begin(old);say('Treino recuperado e em pausa')}
+</script></body></html>

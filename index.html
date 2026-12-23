@@ -36,7 +36,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;f
  <div id="hours" role="img" aria-label="Batimentos por hora"></div><div class="l" id="hoursL">Batimentos por hora: sem dados</div>
 </section>
 <section><h2>Treinos salvos</h2><div id="list"></div></section>
-<section><details><summary>Relatório técnico (versão 4)</summary><button id="copy">Copiar relatório</button><pre id="log"></pre></details></section>
+<section><details><summary>Relatório técnico (versão 5)</summary><button id="copy">Copiar relatório</button><pre id="log"></pre></details></section>
 </main><script>
 const $=i=>document.getElementById(i),S='-b5a3-f393-e0a9-e50e24dcca9e',p2=n=>String(n).padStart(2,'0');
 const hex=a=>[...a].map(b=>b.toString(16).padStart(2,'0')).join(' '),wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -72,6 +72,8 @@ function drawHours(){
   $('hoursL').textContent=on.length?`Batimentos por hora: de ${Math.min(...on)} a ${Math.max(...on)} bpm`:'Batimentos por hora: sem dados';
 }
 async function askToday(){const t=new Date(),q=[t.getFullYear()-2000,t.getMonth()+1,t.getDate(),0,0];await send(frame(0x51,0x80,[0,...q,...q]))}
+// O Bluefy só libera serviços citados em "filters"; o Chrome usa "optionalServices".
+const UART='6e400001'+S;
 let linking=false;
 let lastData=0;
 // A conexão pode cair logo ao abrir: tenta de novo, soltando a anterior.
@@ -79,17 +81,21 @@ async function linkRetry(max){
   if(linking)return;linking=true;
   try{for(let i=1;;i++){
     say(`Conectando ao relógio (tentativa ${i} de ${max})`);
-    try{await link();ready();return}
+    try{await link(i);ready();return}
     catch(e){tx=null;log('Falhou em '+why(e));try{dev.gatt.disconnect()}catch{}
       if(i>=max)throw e;await wait(Math.min(1500*i,5000))}
   }}finally{linking=false}
 }
 function ready(){$('con').textContent='Conectado';$('con').disabled=true;say('Conectado a '+(dev.name||'relógio'))}
-async function link(){
+async function link(turn=1){
   part=null;const t0=Date.now();
   const step=async(what,ms,f)=>{try{const x=await limit(f(),ms,what);log(`ok: ${what}`);return x}catch(e){const m=why(e);throw Error(m.startsWith(what)?m:`${what}: ${m}`)}};
   const g=await step('conexão',25000,()=>dev.gatt.connect())||dev.gatt;
-  const s=await step('serviço',20000,()=>g.getPrimaryService('6e400001'+S));
+  await wait(1000);
+  // Dois modos de busca, alternados: direto pelo canal ou pela lista completa.
+  const direct=()=>step('serviço direto',12000,()=>g.getPrimaryService(UART));
+  const listed=()=>step('lista de serviços',12000,async()=>{const a=await g.getPrimaryServices();log('serviços: '+a.map(x=>x.uuid).join(', '));const x=a.find(x=>String(x.uuid).toLowerCase()===UART);if(!x)throw Error('canal ausente');return x});
+  const s=await(turn%2?direct():listed());
   const w=await step('canal de envio',10000,()=>s.getCharacteristic('6e400002'+S)),n=await step('canal de leitura',10000,()=>s.getCharacteristic('6e400003'+S));
   n.addEventListener('characteristicvaluechanged',onData);
   await step('avisos',10000,()=>n.startNotifications());tx=w;
@@ -103,14 +109,14 @@ async function link(){
   if(lastData<t0)throw Error('resposta do relógio: nada em 8 s');
 }
 async function lost(){
-  tx=null;hrState='off';if(linking)return;
+  tx=null;hrState='off';if(linking){log('A conexão caiu durante a abertura');return}
   $('con').disabled=false;$('con').textContent='Conectar';say('Relógio desconectado');
   if(W){$('con').disabled=true;try{await linkRetry(60)}catch{$('con').disabled=false;say('Não consegui reconectar. Toque em Conectar.')}}
 }
 $('con').onclick=async()=>{
   if(!navigator.bluetooth)return say('Este navegador não acessa o Bluetooth. No iPhone use o Bluefy; no Windows, Chrome ou Edge.');
   $('con').disabled=true;
-  try{const d=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:['6e400001'+S]});
+  try{const d=await navigator.bluetooth.requestDevice({filters:[{services:[UART]},{namePrefix:'Ultra8'}],optionalServices:[UART]});
     if(d!==dev){dev=d;d.addEventListener('gattserverdisconnected',lost)}
     await linkRetry(6);await askToday();
   }catch(e){if(!tx){$('con').disabled=false;say(e.name==='NotFoundError'?'Nenhum relógio escolhido':'Não conectou. Confira se outro app ou aba está usando o relógio e tente de novo. ('+why(e)+')')}}
@@ -210,6 +216,6 @@ function drawList(){
   if(!all.length)$('list').textContent='Nenhum treino ainda.';
 }
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(lines.join('\n'));$('copy').textContent='Copiado'}catch{const r=document.createRange();r.selectNodeContents($('log'));getSelection().removeAllRanges();getSelection().addRange(r)}};
-log('Versão 4, '+navigator.userAgent);drawHours();drawList();
+log('Versão 5, '+navigator.userAgent);drawHours();drawList();
 const old=load('current',null);if(old){if(old.state==='run'){const l=old.segs.flat().at(-1)?.[0]||old.since;old.ms+=Math.max(0,l-old.since);old.state='pause'}begin(old);say('Treino recuperado e em pausa')}
 </script></body></html>
